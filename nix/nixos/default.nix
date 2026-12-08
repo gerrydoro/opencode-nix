@@ -2,8 +2,15 @@
 #
 # Options in, one systemd unit per server instance out.  Every decision about
 # *what* runs lives in ./service-plan.nix; this file only knows how to emit
-# that decision as a unit, a user, and a group.  Keeping the split sharp is
-# what lets the plan be evaluated on its own, without a system closure.
+# that decision as a unit.  Keeping the split sharp is what lets the plan be
+# evaluated on its own, without a system closure.
+#
+# The server runs as an account that already exists, and shares that account's
+# $HOME with the clients that connect to it.  That sharing is the point: a
+# session lives in one SQLite file owned by whichever server a client talks to,
+# so two servers over two homes are two sets of sessions that never meet, and
+# two servers over one home corrupt it.  There is exactly one server, and
+# everything else is discovery.
 
 {
   config,
@@ -17,7 +24,6 @@ with lib;
 let
   cfg = config.services.opencode;
   plan = import ./service-plan.nix { inherit lib; };
-  credential = import ./credential.nix { inherit lib; };
 
   # This module targets opencode 2.x and nothing else, so a package older
   # than 2.0 is rejected here rather than allowed to run a command line it
@@ -60,20 +66,25 @@ let
       options = s;
     };
 
+  # Only enabled instances take part: a disabled one is inert, so its
+  # misconfiguration must not block the build.
+  enabled = filterAttrs (n: s: s.enable) cfg.servers;
+
   # Directives the module always wins on. Everything else in the unit is the
   # caller's to set through serviceConfig, so the forced set is stated once,
   # here, rather than implied by a merge order.
   #
   # `Restart` is NOT in this set: it belongs to the first (defaults) block so
   # a caller can override it, as it always could.
+  #
+  # `Group` is not here either. An empty `group` means the unit omits it and
+  # systemd uses the account's own primary group, which is the right answer
+  # far more often than a group this module would have to invent.
   forcedDirectives = {
     Type = "exec";
     ExecStartPre = [ "" ];
     User = null;
-    Group = null;
     ExecStart = null;
-    LoadCredential = null;
-    WorkingDirectory = null;
     Environment = null;
   };
 in
@@ -88,11 +99,47 @@ in
         vocabulary, and an older package fails evaluation rather than
         crashing the unit.
 
-        Keep this equal to the version of the `opencode` CLI (and any other
-        client) sharing the same database: opencode runs its SQLite
+        This derivation must be the *same one* the clients on this machine
+        run, and not merely the same version. A build stamps a channel into
+        the binary, and the channel names the registration file the server
+        writes and the one its clients read. A `latest` client looks for
+        `service.json`; a `prod` server writes `service-prod.json`. The
+        client finds nothing, concludes no server exists, and starts one of
+        its own -- against the same database file the first server already
+        has open, because that name is channel-independent. Nothing errors.
+        The two servers simply diverge, and whichever writes last wins.
+
+        The same reasoning applies to the schema: opencode runs its SQLite
         migrations on startup and does not tolerate a schema newer than the
         code writing to it. A server one minor behind its client fails every
         prompt with a NOT NULL constraint violation on `session_message.seq`.
+      '';
+    };
+
+    # Machine-wide opencode configuration. opencode reads /etc/opencode as a
+    # managed settings source, which loads last and so outranks every other
+    # layer, including the account's own configuration directory.
+    settings = mkOption {
+      type = types.attrs;
+      default = { };
+      example = {
+        model = "anthropic/claude-sonnet-4-20250514";
+      };
+      description = ''
+        opencode configuration for this machine, written as JSONC to
+        `/etc/opencode/opencode.jsonc` from the store.
+
+        Two consequences of that location are worth stating. It applies to
+        every opencode process on the machine, clients included, not only to
+        the server this module starts. And it is a *managed* source, so it
+        overrides the account's own `~/.config/opencode`, project
+        configuration and `OPENCODE_CONFIG_CONTENT` rather than sitting
+        beneath them.
+
+        The file stays read-only on purpose. It is a configuration source,
+        not a directory the server writes to: the runtime state -- the
+        generated password, the registration -- belongs to the account and
+        lives under its own `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME`.
       '';
     };
 
@@ -101,12 +148,6 @@ in
     # across the whole interface instead of the three options that used to
     # reach through to it.
     defaultOptions = {
-      workspaceDir = mkOption {
-        type = types.path;
-        default = "/";
-        description = "Default working directory for all server instances.";
-      };
-
       port = mkOption {
         type = types.int;
         default = 4096;
@@ -162,12 +203,6 @@ in
               description = "Whether to enable this opencode server instance.";
             };
 
-            workspaceDir = mkOption {
-              type = types.path;
-              default = cfg.defaultOptions.workspaceDir;
-              description = "Working directory for the server process.";
-            };
-
             port = mkOption {
               type = types.int;
               default = cfg.defaultOptions.port;
@@ -186,80 +221,17 @@ in
               description = "Allowed CORS origins for this server.";
             };
 
-            authentication = mkOption {
-              description = ''
-                HTTP basic authentication for this server.
-
-                opencode 2.x has no unauthenticated mode: a server started
-                without a password generates a random one and never prints it,
-                which locks every API call out of the server, so one of the two
-                options below is required. The username is always `opencode`:
-                opencode 2.x removed `OPENCODE_SERVER_USERNAME` and hardcodes
-                it, so there is nothing here to set.
-              '';
-              default = { };
-              type = types.submodule {
-                options = {
-                  password = mkOption {
-                    type = types.str;
-                    default = "";
-                    description = ''
-                      Password in plain text. Prefer `passwordFile` for secrets:
-                      this value is baked into the unit file, which is
-                      world-readable.
-                    '';
-                  };
-
-                  passwordFile = mkOption {
-                    type = types.str;
-                    default = "";
-                    description = ''
-                      Path to a file whose entire contents are the password,
-                      e.g. `config.sops.secrets.foo.path` for sops-nix.
-
-                      The file is handed to the service through systemd's
-                      `LoadCredential`, so the service does not need read access
-                      to the secret itself, and the password is not written into
-                      the unit file.
-                    '';
-                  };
-                };
-              };
-            };
-
-            settings = mkOption {
-              type = types.attrs;
-              default = { };
-              example = {
-                model = "anthropic/claude-sonnet-4-20250514";
-              };
-              description = ''
-                opencode configuration for this instance, written as JSONC to
-                `/etc/opencode-<name>/opencode/opencode.jsonc` and read through
-                `XDG_CONFIG_HOME`.
-
-                opencode 2.x has no `OPENCODE_CONFIG_FILE` and ignores
-                `/etc/opencode/opencode.jsonc`; it discovers configuration
-                from `$XDG_CONFIG_HOME/opencode`, so the generated file has to
-                be placed where it will be looked for. With no settings nothing
-                is written and opencode falls back to the configuration
-                directory of the user it runs as.
-              '';
-            };
-
-            extraEnv = mkOption {
-              type = types.attrsOf types.str;
-              default = cfg.defaultOptions.extraEnv;
-              description = "Extra environment variables for this server.";
-            };
-
             user = mkOption {
-              type = types.str;
-              default = "";
+              type = types.nonEmptyStr;
               description = ''
-                System user the service runs as. Defaults to
-                'opencode-<name>' if empty. Set this and the module creates
-                neither the user nor the group — supply both yourself.
+                Account the server runs as. It must already exist; the module
+                creates neither an account nor a group.
+
+                This is the account whose `$HOME` decides where the database,
+                the registration file and the service configuration live, so
+                it must be the account whose sessions you want to see. Run it
+                as a service account and the server keeps its own private
+                state that no client on the machine will ever find.
               '';
             };
 
@@ -267,9 +239,8 @@ in
               type = types.str;
               default = "";
               description = ''
-                System group the service runs as. Defaults to the effective
-                user's own group. Set this and the module creates no group —
-                supply one yourself.
+                Group the server runs as. Empty, the default, omits
+                `Group=` and lets systemd use the account's primary group.
               '';
             };
 
@@ -277,8 +248,8 @@ in
               type = types.str;
               default = cfg.defaultOptions.logLevel;
               description = ''
-                Log level: DEBUG, INFO, WARN, or ERROR. Empty string uses
-                opencode's default (INFO).
+                Log level: all, trace, debug, info, warn, warning, error,
+                fatal, or none. Empty string uses opencode's default (info).
               '';
             };
 
@@ -286,6 +257,12 @@ in
               type = types.bool;
               default = cfg.defaultOptions.printLogs;
               description = "Print logs to stderr (captured by systemd journal).";
+            };
+
+            extraEnv = mkOption {
+              type = types.attrsOf types.str;
+              default = cfg.defaultOptions.extraEnv;
+              description = "Extra environment variables for this server.";
             };
 
             serviceConfig = mkOption {
@@ -296,12 +273,19 @@ in
                 module forces. Any directive may be set; the following are
                 always taken from the module and cannot be overridden:
 
-                `Type`, `ExecStartPre`, `User`, `Group`, `ExecStart`,
-                `LoadCredential`, `WorkingDirectory` and `Environment`.
+                `Type`, `ExecStartPre`, `User`, `ExecStart` and `Environment`.
 
                 Commonly useful here: `After`, `Wants`, `Requires`,
                 `Restart`, `RestartSec`, `SupplementaryGroups`,
                 `MemoryMax`, `Nice`, `IOSchedulingClass`.
+
+                `Restart` defaults to `on-failure`, which is what keeps a
+                client that stops the server -- `opencode service stop`, or
+                any `opencode service set` -- from leaving the machine
+                without one. It does not restart a clean exit, and the
+                server exits cleanly when it finds another server already
+                registered on its port, so `always` would restart-loop
+                against that case instead of fixing it.
               '';
             };
           };
@@ -312,93 +296,49 @@ in
     };
   };
 
-  config =
-    let
-      # Only enabled instances take part: a disabled one is inert, so its
-      # misconfiguration must not block the build.
-      enabled = filterAttrs (n: s: s.enable) cfg.servers;
-    in
-    mkIf (cfg.servers != { }) {
-      assertions = concatMap (s: s.assertions) (mapAttrsToList (n: s: mkPlan n s) enabled);
+  config = {
+    assertions = mkIf (cfg.servers != { }) (
+      concatMap (s: s.assertions) (mapAttrsToList (n: s: mkPlan n s) enabled)
+    );
 
-      users.users = mapAttrs' (
-        n: s:
-        let
-          i = plan.identityOf n s;
-        in
-        lib.nameValuePair i.user {
-          isSystemUser = true;
-          group = i.group;
-          home = i.home;
-          createHome = false;
-        }
-      ) (filterAttrs (n: s: s.enable && (plan.identityOf n s).managedUser) cfg.servers);
-
-      users.groups = mapAttrs' (
-        n: s:
-        let
-          i = plan.identityOf n s;
-        in
-        lib.nameValuePair i.group { }
-      ) (filterAttrs (n: s: s.enable && (plan.identityOf n s).managedGroup) cfg.servers);
-
-      # opencode discovers its configuration from $XDG_CONFIG_HOME/opencode, so
-      # the generated file has to be placed there rather than at the path the
-      # docs still advertise. Read-only: the service never writes it back.
-      environment.etc = mapAttrs' (
-        n: s:
-        lib.nameValuePair "opencode-${n}/opencode/opencode.jsonc" {
-          source = pkgs.writeText "opencode-${n}.json" (builtins.toJSON s.settings);
-        }
-      ) (filterAttrs (n: s: s.enable && s.settings != { }) cfg.servers);
-
-      systemd.services = mapAttrs' (
-        n: s:
-        let
-          i = plan.identityOf n s;
-          p = mkPlan n s;
-          # The command line is composed here, from the package the caller chose
-          # and that the version gate just validated, so credential.nix never
-          # picks a package of its own.
-          command = "${mkPackage}/bin/opencode ${escapeShellArgs p.argv}";
-          delivered = credential.deliver pkgs {
-            name = n;
-            inherit command;
-            secret = p.secret;
-            credential = p.credential;
-          };
-        in
-        lib.nameValuePair "opencode-${n}" {
-          description = p.description;
-          wantedBy = [ "multi-user.target" ];
-          wants = [ "network-online.target" ];
-          after = [ "network-online.target" ];
-
-          # `Restart` and the other caller-serviceable defaults sit in the first
-          # block only, so `serviceConfig` can override them.
-          serviceConfig = {
-            Type = "exec";
-            ExecStartPre = [ "" ];
-            Restart = "on-failure";
-          }
-          // s.serviceConfig
-          // forcedDirectives
-          // {
-            User = i.user;
-            Group = i.group;
-            ExecStart = delivered.execStart;
-
-            # sops-nix secrets are root-owned 0400, but the service runs as an
-            # unprivileged user. LoadCredential hands the file to the service
-            # through $CREDENTIALS_DIRECTORY, owned by the service user, so the
-            # secret never has to be made user-readable to be readable.
-            LoadCredential = optional (delivered.loadCredential != null) delivered.loadCredential;
-
-            WorkingDirectory = p.workingDirectory;
-
-            Environment = p.env ++ [ "PATH=/run/current-system/sw/bin" ];
-          };
-        }
-      ) (filterAttrs (n: s: s.enable) cfg.servers);
+    environment.etc = mkIf (cfg.settings != { }) {
+      "opencode/opencode.jsonc".source = pkgs.writeText "opencode.json" (builtins.toJSON cfg.settings);
     };
+
+    systemd.services = mapAttrs' (
+      n: s:
+      let
+        p = mkPlan n s;
+        # The command line is composed here, from the package the caller chose
+        # and that the version gate just validated, so the plan never picks a
+        # package of its own.
+        command = "${mkPackage}/bin/opencode ${escapeShellArgs p.argv}";
+      in
+      lib.nameValuePair "opencode-${n}" {
+        description = p.description;
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" ];
+
+        # `Restart` and the other caller-serviceable defaults sit in the first
+        # block only, so `serviceConfig` can override them.
+        serviceConfig = {
+          Type = "exec";
+          ExecStartPre = [ "" ];
+          Restart = "on-failure";
+        }
+        // s.serviceConfig
+        // forcedDirectives
+        // {
+          User = s.user;
+          ExecStart = command;
+
+          Environment = p.env ++ [ "PATH=/run/current-system/sw/bin" ];
+        }
+        // optionalAttrs (s.group != "") {
+          Group = s.group;
+        };
+      }
+    ) enabled;
+  };
 }
